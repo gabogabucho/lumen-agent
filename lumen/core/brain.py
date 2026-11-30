@@ -39,6 +39,7 @@ from lumen.core.personality import Personality
 from lumen.core.registry import CapabilityKind, Registry
 from lumen.core.model_router import ModelRouter, ModelRouterConfig
 from lumen.core.provider_health import ProviderHealthTracker
+from lumen.core.schedule import ScheduleHandlerRegistry
 from lumen.core.surfaces import build_render_surface_tool, execute_render_surface
 from lumen.core.tool_policy import ToolPolicy, ToolRisk
 from lumen.core.confirmation_gate import ConfirmationGate, ConfirmDecision
@@ -234,6 +235,11 @@ class Brain:
         self.tool_policy.load_defaults()
         self.tool_policy.load_config(config)
         self.confirmation_gate = ConfirmationGate()
+        # Depth 0 is a user turn. run_agent refuses to spawn once this reaches
+        # RunLimits.max_depth, before it builds a child.
+        self.delegation_depth = 0
+        # Extension jobs (E7). The reminder kind stays reserved.
+        self.schedule_handlers = ScheduleHandlerRegistry()
         self._tool_audit_hooks: list[dict[str, Any]] = []
         self._tool_audit_seq = 0
         self._last_detected_language: str = self.language
@@ -2229,6 +2235,49 @@ class Brain:
         shell sin tocar atributos privados.
         """
         self._surface_renderer = renderer
+
+    async def render_surface_data(self, surface, data, id=None):
+        """Push ``data`` to an already open surface by id, without an LLM turn.
+
+        Same renderer the ``render_surface`` tool uses. A repeated ``id``
+        updates that surface in place.
+        """
+        from lumen.core.surfaces import render_surface_data as _push
+
+        return await _push(self, surface, data, id=id)
+
+    async def run_agent(
+        self,
+        *,
+        agent,
+        task,
+        registry=None,
+        tools=None,
+        session=None,
+        workspace=None,
+        limits=None,
+        model=None,
+        wrap_tool=None,
+    ):
+        """Run a discovered specialist as one child brain. Keyword-only.
+
+        The child does not see this session's history. Its tools are the
+        allowlist (``tools`` or the manifest), not this brain's tools.
+        """
+        from lumen.core.run_agent import run_agent as _run
+
+        return await _run(
+            agent=agent,
+            task=task,
+            parent=self,
+            registry=registry if registry is not None else self.registry,
+            tools=tools,
+            session=session,
+            workspace=workspace,
+            limits=limits,
+            model=model,
+            wrap_tool=wrap_tool,
+        )
 
     async def _render_surface(self, arguments: str) -> dict:
         """Puerta de ejecución de render_surface.
