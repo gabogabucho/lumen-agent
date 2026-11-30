@@ -127,6 +127,7 @@ class ModuleRuntimeContext:
     lumen_dir: Path | None = None
     brain: Any = None
     registered_tools: list[str] = field(default_factory=list)
+    _schedule_unregisters: list = field(default_factory=list)
     inbox: Any = None
     #: Optional session to bind proactive messages/system events to. Hosts
     #: that act outside a chat turn can pass a session explicitly per call.
@@ -417,10 +418,20 @@ class ModuleRuntimeContext:
 
     def unregister_registered_tools(self) -> None:
         if self.connectors is None:
+            self.unregister_schedule_handlers()
             return
         for tool_name in list(self.registered_tools):
             self.connectors.unregister_tool(tool_name)
         self.registered_tools.clear()
+        self.unregister_schedule_handlers()
+
+    def unregister_schedule_handlers(self) -> None:
+        for unregister in list(self._schedule_unregisters):
+            try:
+                unregister()
+            except Exception:
+                logger.debug("schedule handler unregister failed", exc_info=True)
+        self._schedule_unregisters.clear()
 
     def register_inbound_hook(self, channel: str, handler, *, timeout_seconds: float | None = None):
         """Register an official ordered pre-route hook for a channel.
@@ -470,6 +481,100 @@ class ModuleRuntimeContext:
                     metadata=merged_metadata,
                 )
         return HookResult(action="pass_through", metadata=merged_metadata)
+
+    async def run_agent(
+        self,
+        *,
+        agent,
+        task,
+        tools=None,
+        limits=None,
+        workspace=None,
+        wrap_tool=None,
+    ):
+        """Run a specialist through this module's Brain. Keyword-only.
+
+        ``brain`` is read with ``object.__getattribute__`` so a subclass that
+        hides the attribute still cannot skip the runtime. No Brain means no
+        child is built.
+        """
+        brain = object.__getattribute__(self, "brain")
+        runner = getattr(brain, "run_agent", None) if brain is not None else None
+        if not callable(runner):
+            import uuid
+
+            from lumen.core.run_agent import AgentRunResult
+
+            label = agent.strip() if isinstance(agent, str) else str(getattr(agent, "name", "") or "")
+            return AgentRunResult(
+                ok=False,
+                agent=label,
+                run_id=uuid.uuid4().hex,
+                error="runtime_no_disponible",
+                error_kind="capability",
+            )
+        return await runner(
+            agent=agent,
+            task=task,
+            tools=tools,
+            limits=limits,
+            workspace=workspace,
+            wrap_tool=wrap_tool,
+            session=self.session,
+            registry=getattr(brain, "registry", None),
+        )
+
+    def register_schedule_handler(self, kind: str, handler):
+        """Register ``handler`` for scheduler jobs of ``kind``.
+
+        The token removes it from this context and from the Brain registry.
+        Handlers can be registered even when the scheduler module is not
+        running; nothing fires until that loop is active. ``reminder`` is
+        reserved and raises.
+        """
+        from lumen.core.schedule import ScheduleHandlerRegistry
+
+        local = getattr(self, "schedule_handlers", None)
+        if not isinstance(local, ScheduleHandlerRegistry):
+            local = ScheduleHandlerRegistry()
+            self.schedule_handlers = local
+        owner = str(getattr(self, "name", "") or "")
+        unregister_local = local.register(kind, handler, owner=owner)
+
+        brain = object.__getattribute__(self, "brain")
+        shared = getattr(brain, "schedule_handlers", None) if brain is not None else None
+        unregister_shared = None
+        if isinstance(shared, ScheduleHandlerRegistry) and shared is not local:
+            try:
+                unregister_shared = shared.register(kind, handler, owner=owner)
+            except Exception:
+                unregister_local()
+                raise
+
+        def unregister() -> None:
+            unregister_local()
+            if unregister_shared is not None:
+                unregister_shared()
+            if unregister in self._schedule_unregisters:
+                self._schedule_unregisters.remove(unregister)
+
+        self._schedule_unregisters.append(unregister)
+        return unregister
+
+    async def render_surface_data(self, surface, data, id=None):
+        """Push data to an open surface through the Brain renderer.
+
+        Without a Brain, or if the Brain has no ``render_surface_data``, the
+        result is ``surface_unavailable`` and nothing is drawn.
+        """
+        brain = object.__getattribute__(self, "brain")
+        renderer = getattr(brain, "render_surface_data", None) if brain is not None else None
+        if not callable(renderer):
+            from lumen.core.surfaces import RenderResult
+
+            echoed = id if isinstance(id, str) and id.strip() else None
+            return RenderResult(ok=False, id=echoed, reason="surface_unavailable")
+        return await renderer(surface, data, id=id)
 
 
 def _load_runtime_module(

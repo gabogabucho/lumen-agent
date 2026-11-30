@@ -1102,6 +1102,114 @@ How it behaves:
 
 ---
 
+## Specialist runs, extensible schedules, surface updates
+
+Three generic plugs. A product that never calls them keeps the same turns,
+reminders and `render_surface` behavior as before.
+
+### Run a specialist (`run_agent`)
+
+`Brain.run_agent` and `ModuleRuntimeContext.run_agent` start one child Brain
+for an agent the registry already discovered (`CapabilityKind.AGENT`, status
+READY, with a personality file). The call is keyword-only:
+
+```python
+result = await context.run_agent(
+    agent="researcher",          # capability or its name
+    task="Summarize the notes.",
+    tools=None,                  # None: manifest tools. []: no tools
+    limits=None,                 # RunLimits or a dict of its fields
+    workspace=None,              # default: a fresh temp directory
+    wrap_tool=None,              # (name, params, handler) -> result
+)
+```
+
+The child has its own session and its own `memory.db`. The parent session's
+history is not copied and is not written. Tools are an allowlist: the `tools`
+argument, or the manifest when `tools` is omitted. The parent's tools are not
+inherited. A call outside the list returns `tool_not_allowed` and does not run
+the handler.
+
+The child shares the parent's tool policy, confirmation gate and tool-audit
+hooks, so an execution still emits an E3 `ToolAuditEvent`. Denials (not
+allowed, confirmation rejected, missing `approval_id`) are not audited.
+`publish`, `pay` and `delete` require a non-empty `approval_id` argument even
+when the gate auto-approves. The plug checks that the argument is present; it
+does not look up an approval record.
+
+`RunLimits` defaults are `max_depth=2` (the user turn is depth 0),
+`max_tool_calls=40`, `max_wall_s=900`, `max_iterations=3`, `budget_usd=None`.
+Reaching the depth limit returns `error_kind="depth"` before a child exists.
+The wall clock returns `error_kind="timeout"`. Cancelling the task returns
+`error_kind="cancelled"` (a result, not a raised `CancelledError`).
+`BudgetExceeded` from `wrap_tool`, `max_tool_calls`, or a reported usage
+`cost` / `total_cost` above `budget_usd` returns `error_kind="budget"`.
+`max_iterations` stops the loop and still returns `ok=True` with whatever
+text the model produced. `budget_usd` only sums a cost the model response
+already reported; there is no token price table.
+
+`AgentRunResult` carries `ok`, `agent`, `run_id`, `message`, `tool_calls`,
+`artifacts` (paths relative to that run's workspace), `usage`, `error`,
+`error_kind` and `workspace`. If the context has no Brain, the result is
+`error="runtime_no_disponible"`, `error_kind="capability"`, and no child is
+built.
+
+### Extensible schedules
+
+The scheduler module is still the reminder loop (SQLite, 30s sweep, channel
+delivery, restart survival). `lumen.core.schedule` is the implementation;
+the module connectors re-export it. A module can register another job kind:
+
+```python
+unregister = context.register_schedule_handler("digest", handle_digest)
+
+await runtime.create_job(
+    text="Monday digest",
+    when="2026-11-30 09:00",       # or leave empty when the cadence has a next slot
+    recurrence="every monday 9am", # also: 30m, 2h, 1d, every 2h, daily,
+                                   # weekly:mon, 5-field cron
+    kind="digest",                 # keyword-only; default "reminder"
+    payload={"board": "ops"},
+    timezone_name="America/Argentina/Buenos_Aires",  # wins over locale.timezone
+    catch_up=False,
+    grace_minutes=15,
+)
+```
+
+`kind="reminder"` cannot be replaced and keeps today's create/list/cancel/fire
+semantics, including the LLM tool schema (`text`, `when`, `recurrence`,
+`channel`, `chat_id` only). Reminders that become due while the process was
+down are still delivered. `catch_up` and `grace_minutes` apply to other kinds:
+inside the grace window, or when `catch_up` is true, the handler runs once and
+a recurring job moves to its next future slot; outside the grace window the
+occurrence is marked `missed` and the handler is not called.
+
+An unknown kind is stored as `failed` with `last_error="kind_desconocido"`.
+The row is kept. Each occurrence is claimed in `executions` with
+`UNIQUE(job_id, scheduled_instant)` before the handler runs, so a second sweep
+does not dispatch it again. Registering a handler does not start the loop; if
+the scheduler module is not active, the handler simply never fires.
+
+### Push surface data (`render_surface_data`)
+
+```python
+result = await context.render_surface_data(
+    "notification",
+    {"title": "Listo"},
+    id="panel-1",   # omit to mint upsert-<id>; the same id updates in place
+)
+```
+
+The surface must already be READY. `data` is validated against the surface
+JSON Schema (draft-07) and then handed to the same renderer as
+`render_surface`: `(surface, data, id)`. Nothing goes through the LLM.
+`RenderResult.reason` is `surface_unavailable` (missing Brain, unknown or not
+READY surface, no renderer, renderer failed or returned not ok) or
+`invalid_data`. `rendered` is true once the renderer was called. Updates that
+share an id run one at a time.
+
+---
+
 ## Module catalog sources
 
 Lumen ships with its own catalog (`lumen/catalog/index.yaml`). You can merge

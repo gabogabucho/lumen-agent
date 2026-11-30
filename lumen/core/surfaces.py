@@ -12,9 +12,13 @@ Una superficie queda READY solo cuando ambas mitades existen:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
+import threading
 import time
+import uuid
 from dataclasses import dataclass
 from inspect import isawaitable
 from pathlib import Path
@@ -25,6 +29,8 @@ from jsonschema import Draft7Validator
 
 from lumen.core.module_manifest import validate_manifest_version
 from lumen.core.registry import Capability, CapabilityKind, CapabilityStatus, Registry
+
+logger = logging.getLogger(__name__)
 
 PROTOCOL_CONTRACT_V3 = "x-lumen-desktop/3"
 PROTOCOL_MAJOR = 3
@@ -513,3 +519,101 @@ async def execute_render_surface(
     if isawaitable(result):
         result = await result
     return result
+
+
+# ---------------------------------------------------------------------------
+# E8: push data to an open surface without an LLM turn
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RenderResult:
+    """Outcome of pushing data at a surface that is already open.
+
+    ``reason`` is only ``surface_unavailable`` or ``invalid_data``.
+    ``rendered`` means the shell renderer was invoked. ``delivered`` follows
+    a true result or a dict whose ``ok`` is true.
+    """
+
+    ok: bool
+    id: str | None = None
+    rendered: bool = False
+    delivered: bool = False
+    reason: str | None = None
+
+
+_SURFACE_LOCKS = threading.Lock()
+
+
+def _surface_id_lock(brain, surface_id: str) -> asyncio.Lock:
+    """One asyncio lock per surface id, stored on the brain."""
+    with _SURFACE_LOCKS:
+        locks = getattr(brain, "_surface_data_locks", None)
+        if not isinstance(locks, dict):
+            locks = {}
+            setattr(brain, "_surface_data_locks", locks)
+        lock = locks.get(surface_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[surface_id] = lock
+        return lock
+
+
+def _data_matches_schema(schema: Any, data: Any) -> bool:
+    if not isinstance(data, dict) or not isinstance(schema, dict):
+        return False
+    try:
+        return Draft7Validator(schema).is_valid(data)
+    except Exception:
+        return False
+
+
+async def render_surface_data(brain, surface, data, id=None) -> RenderResult:
+    """Update an open surface in place. Does not call the LLM.
+
+    The surface must be READY and ``data`` must validate against its JSON
+    Schema. ``id`` is minted only after that check. The same id is delivered
+    again to the E4 renderer ``(surface, data, id)``; calls that share an id
+    run one at a time.
+    """
+    requested = id.strip() if isinstance(id, str) else ""
+    surface_name = str(surface or "").strip()
+    registry = getattr(brain, "registry", None) if brain is not None else None
+    if registry is None or not surface_name:
+        return RenderResult(ok=False, id=requested or None, reason="surface_unavailable")
+
+    cap = registry.get(CapabilityKind.SURFACE, surface_name)
+    if cap is None or not cap.is_ready():
+        return RenderResult(ok=False, id=requested or None, reason="surface_unavailable")
+    schema = (cap.metadata or {}).get("schema")
+    if not _data_matches_schema(schema, data):
+        return RenderResult(ok=False, id=requested or None, reason="invalid_data")
+
+    surface_id = requested or f"upsert-{uuid.uuid4().hex}"
+    renderer = getattr(brain, "_surface_renderer", None)
+    if not callable(renderer):
+        return RenderResult(ok=False, id=surface_id, rendered=False, reason="surface_unavailable")
+
+    async with _surface_id_lock(brain, surface_id):
+        try:
+            result = renderer(surface_name, data, surface_id)
+            if isawaitable(result):
+                result = await result
+        except Exception:
+            logger.warning("surface renderer failed for %s", surface_name, exc_info=True)
+            return RenderResult(
+                ok=False,
+                id=surface_id,
+                rendered=True,
+                delivered=False,
+                reason="surface_unavailable",
+            )
+
+    delivered = result is True or (isinstance(result, dict) and result.get("ok") is True)
+    return RenderResult(
+        ok=delivered,
+        id=surface_id,
+        rendered=True,
+        delivered=delivered,
+        reason=None if delivered else "surface_unavailable",
+    )
